@@ -12,8 +12,8 @@
   const HOME_SYM = CFG.homeCurrencySymbol || "₹";
   const HOME_CUR = CFG.homeCurrency || "INR";
   const FX_RATES = CFG.toHomeCurrency || { INR: 1 };
-  const FOREIGN_CURS = (CFG.currencies || ["SGD", "MYR", "INR"]).filter(c => c !== HOME_CUR);
-  const PRIMARY_FX_CUR = FOREIGN_CURS[0] || "SGD";
+  const FOREIGN_CURS = (CFG.currencies || []).filter(c => c !== HOME_CUR);
+  const PRIMARY_FX_CUR = FOREIGN_CURS[0] || HOME_CUR;
   const PRIMARY_FX_RATE = FX_RATES[PRIMARY_FX_CUR] || 1;
 
   const DATA = {};
@@ -40,7 +40,7 @@
     searchQuery: "",
     searchFilter: "all",
     csvDrawerOpen: false,
-    toolkitCity: Object.keys(CFG.cities || { SIN: {}, KUL: {} })[0] || "SIN",
+    toolkitCity: Object.keys(CFG.cities || {})[0] || "",
     toolkitEditingNote: false,
     liveWeather: {}
   };
@@ -312,11 +312,7 @@
       const v = raw && JSON.parse(raw);
       if (Array.isArray(v)) return v.map(String);
     } catch (_) {}
-    return [
-      "Buy Kaya Jam jars from **Ya Kun** at Changi T3 basement before flight to KUL.",
-      "Collect physical **Touch 'n Go card** at KL Sentral customer service kiosk.",
-      "Satay Club street order **stall #7** at Lau Pa Sat (outdoor row)."
-    ];
+    return [];
   }
 
   function saveNotes(lines) {
@@ -722,6 +718,7 @@
                     <span class="text-[11px] font-label text-primary shrink-0">${esc(it.cost || "")}</span>
                   </div>
                   <p class="text-[11px] font-label text-outline">${esc(it.type || "")}${it.day ? ` · ${esc(it.day)}` : ""}</p>
+                  ${GKEY ? `<p class="text-[11px] font-label text-on-surface-variant" data-gplace="${esc(`${it.name}, ${it.cluster || ""}`)}"></p>` : ""}
                   ${it.notes ? `<p class="text-xs text-on-surface-variant leading-relaxed">${esc(it.notes)}</p>` : ""}
                 </a>`).join("")}
             </section>`).join("")}
@@ -734,6 +731,143 @@
   /* ═══════════════════════════════════════════════════════════════════════
      SCREEN 4: MAP — DARK CARTOGRAPHY & WEATHER RADAR (stitch_04_map_google_weather)
      ═══════════════════════════════════════════════════════════════════════ */
+  /* ── Google Maps Platform (Places, Routes, Map Tiles) ──────────────────
+     Active only when CFG.googleMaps.apiKey is set (deploy.sh injects it into
+     the private vault copy; public build stays keyless → OpenFreeMap only).
+     POST results cached in localStorage so they work offline; tiles are
+     cached by the service worker. */
+  const GKEY = CFG.googleMaps?.apiKey || "";
+  const DAY = 86400000;
+
+  async function gCached(key, ttl, fn) {
+    const k = `voyager_g_${SLUG}_${key}`;
+    let hit = null;
+    try { hit = JSON.parse(localStorage.getItem(k) || "null"); } catch (_) {}
+    if (hit && Date.now() - hit.t < ttl) return hit.v;
+    if (!GKEY || !navigator.onLine) return hit?.v ?? null;
+    try {
+      const v = await fn();
+      try { localStorage.setItem(k, JSON.stringify({ t: Date.now(), v })); } catch (_) {}
+      return v;
+    } catch (_) {
+      return hit?.v ?? null; // stale beats nothing
+    }
+  }
+
+  async function gPost(url, body, fieldMask) {
+    const res = await fetch(url, {
+      method: "POST",
+      referrerPolicy: "strict-origin", // key is referrer-restricted
+      headers: { "Content-Type": "application/json", "X-Goog-Api-Key": GKEY, "X-Goog-FieldMask": fieldMask },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) throw new Error(`${res.status}`);
+    return res.json();
+  }
+
+  // Places API (New) text search → compact live info. Refreshed daily.
+  function placeInfo(query, lat, lon) {
+    return gCached(`place_${query}`, DAY, async () => {
+      const body = { textQuery: query, maxResultCount: 1 };
+      if (typeof lat === "number") body.locationBias = { circle: { center: { latitude: lat, longitude: lon }, radius: 1000 } };
+      const j = await gPost("https://places.googleapis.com/v1/places:searchText", body,
+        "places.id,places.rating,places.userRatingCount,places.businessStatus,places.googleMapsUri,places.currentOpeningHours.openNow,places.regularOpeningHours.weekdayDescriptions");
+      const pl = j.places?.[0];
+      if (!pl) return { none: true };
+      return {
+        rating: pl.rating, count: pl.userRatingCount, status: pl.businessStatus,
+        openNow: pl.currentOpeningHours?.openNow, hours: pl.regularOpeningHours?.weekdayDescriptions || null,
+        uri: pl.googleMapsUri
+      };
+    });
+  }
+
+  // Routes API: transit (fallback walk) between two stops. Cached 7 days.
+  function legInfo(a, b) {
+    return gCached(`leg_${a.lat},${a.lon}_${b.lat},${b.lon}`, 7 * DAY, async () => {
+      const wp = p => ({ location: { latLng: { latitude: p.lat, longitude: p.lon } } });
+      for (const mode of ["TRANSIT", "WALK"]) {
+        const j = await gPost("https://routes.googleapis.com/directions/v2:computeRoutes",
+          { origin: wp(a), destination: wp(b), travelMode: mode },
+          "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline");
+        const r = j.routes?.[0];
+        if (r) return { mode, mins: Math.round(parseInt(r.duration, 10) / 60), km: (r.distanceMeters / 1000).toFixed(1), poly: r.polyline?.encodedPolyline || "" };
+      }
+      return { none: true };
+    });
+  }
+
+  // Google encoded polyline → [[lon, lat], …]
+  function decodePolyline(str) {
+    const pts = []; let i = 0, lat = 0, lon = 0;
+    while (i < str.length) {
+      for (const which of [0, 1]) {
+        let b, shift = 0, out = 0;
+        do { b = str.charCodeAt(i++) - 63; out |= (b & 31) << shift; shift += 5; } while (b >= 32);
+        const d = out & 1 ? ~(out >> 1) : out >> 1;
+        if (which === 0) lat += d; else lon += d;
+      }
+      pts.push([lon / 1e5, lat / 1e5]);
+    }
+    return pts;
+  }
+
+  // Map Tiles API session (dark roadmap). Sessions last ~2 weeks; reuse for 10 days.
+  function googleTileSession() {
+    return gCached("tiles_session", 10 * DAY, async () => {
+      const res = await fetch(`https://tile.googleapis.com/v1/createSession?key=${GKEY}`, {
+        method: "POST", referrerPolicy: "strict-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mapType: "roadmap", language: "en-US", region: CFG.googleMaps?.region || "US", scale: "scaleFactor2x", highDpi: true,
+          styles: [
+            { stylers: [{ invert_lightness: true }, { saturation: -60 }, { lightness: -10 }] },
+            { featureType: "water", stylers: [{ color: "#0b1329" }] },
+            { featureType: "poi.business", stylers: [{ visibility: "off" }] }
+          ]
+        })
+      });
+      if (!res.ok) throw new Error(`${res.status}`);
+      return (await res.json()).session;
+    });
+  }
+
+  function placeBadge(info) {
+    if (!info || info.none) return "";
+    const bits = [];
+    if (info.status && info.status !== "OPERATIONAL") bits.push(`<span class="text-error font-bold">${esc(info.status.replace(/_/g, " ").toLowerCase())}</span>`);
+    else if (info.openNow === true) bits.push(`<span class="text-tertiary font-bold">Open now</span>`);
+    else if (info.openNow === false) bits.push(`<span class="text-amber-300 font-bold">Closed now</span>`);
+    if (info.rating) bits.push(`★ ${info.rating.toFixed(1)}${info.count ? ` (${info.count.toLocaleString("en-IN")})` : ""}`);
+    if (info.hours) {
+      const today = info.hours[(new Date().getDay() + 6) % 7]; // Google list starts Monday
+      if (today) bits.push(esc(today.replace(/^[^:]+:\s*/, "")));
+    }
+    return bits.join(" · ");
+  }
+
+  // Fill [data-gplace] and [data-gleg] slots after a render (no re-render → no focus/map loss).
+  // ponytail: sequential fetches; parallelise in small batches if a screen ever feels slow.
+  async function hydrateGoogle() {
+    if (!GKEY) return;
+    const route = STATE.route;
+    for (const el of document.querySelectorAll("[data-gplace]")) {
+      const lat = parseFloat(el.dataset.lat), lon = parseFloat(el.dataset.lon);
+      const info = await placeInfo(el.dataset.gplace, isNaN(lat) ? undefined : lat, isNaN(lon) ? undefined : lon);
+      if (STATE.route !== route) return;
+      el.innerHTML = placeBadge(info);
+    }
+    const pois = route === "map" ? mapPois() : [];
+    for (const el of document.querySelectorAll("[data-gleg]")) {
+      const i = Number(el.dataset.gleg);
+      const leg = await legInfo(pois[i], pois[i + 1]);
+      if (STATE.route !== route) return;
+      if (leg && !leg.none) {
+        el.textContent = `${leg.mode === "WALK" ? "🚶" : "🚇"} ${leg.mins} min · ${leg.km} km`;
+        el.hidden = false;
+      }
+    }
+  }
+
   function mapPois() {
     const pois = DATA["map-config"]?.pois || [];
     if (STATE.mapDay === "all") return pois;
@@ -774,16 +908,18 @@
               <span class="min-w-0 flex-1">
                 <span class="block text-xs font-headline font-semibold text-on-surface truncate">${esc(p.name)}</span>
                 <span class="block text-[10px] font-label text-on-surface-variant truncate">${esc([p.time, p.cluster, p.cost].filter(Boolean).join(" · "))}</span>
+                ${GKEY ? `<span class="block text-[10px] font-label text-on-surface-variant truncate" data-gplace="${esc(p.name)}" data-lat="${p.lat}" data-lon="${p.lon}"></span>` : ""}
               </span>
               <span class="material-symbols-outlined text-sm text-primary">north_east</span>
-            </a>`).join("")}
+            </a>
+            ${GKEY && STATE.mapDay !== "all" && i < pois.length - 1 ? `<p class="pl-10 text-[10px] font-label text-secondary" data-gleg="${i}" hidden></p>` : ""}`).join("")}
         </section>
         ${renderBottomNav("map")}
       </div>
     `;
   }
 
-  function initLiveMapLibreIfActive() {
+  async function initLiveMapLibreIfActive() {
     const container = document.getElementById("live-maplibre-container");
     const fallback = document.getElementById("map-fallback");
     if (!container) return;
@@ -793,10 +929,18 @@
     }
     const mc = DATA["map-config"] || { center: [1.2868, 103.8545], zoom: 13 };
     const pois = mapPois();
+    const session = GKEY ? await googleTileSession() : null;
+    if (STATE.route !== "map" || !document.body.contains(container)) return; // user navigated away while awaiting
+    const style = session ? {
+      version: 8,
+      sources: { g: { type: "raster", tileSize: 256, attribution: "Map data © Google",
+        tiles: [`https://tile.googleapis.com/v1/2dtiles/{z}/{x}/{y}?session=${session}&key=${GKEY}`] } },
+      layers: [{ id: "g", type: "raster", source: "g" }]
+    } : "https://tiles.openfreemap.org/styles/dark";
     try {
       mapInstance = new maplibregl.Map({
         container,
-        style: "https://tiles.openfreemap.org/styles/dark",
+        style,
         center: [mc.center[1], mc.center[0]],
         zoom: mc.zoom || 13,
         attributionControl: { compact: true }
@@ -823,6 +967,11 @@
         if (STATE.mapDay === "all" || pois.length < 2 || map.getSource("day-route")) return;
         try {
           map.addSource("day-route", { type: "geojson", data: { type: "Feature", geometry: { type: "LineString", coordinates: pois.map(p => [p.lon, p.lat]) } } });
+          // Swap straight lines for real Google routes once legs resolve
+          if (GKEY) Promise.all(pois.slice(0, -1).map((p, i) => legInfo(p, pois[i + 1]))).then(legs => {
+            const coords = legs.flatMap((l, i) => l?.poly ? decodePolyline(l.poly) : [[pois[i].lon, pois[i].lat], [pois[i + 1].lon, pois[i + 1].lat]]);
+            if (mapInstance === map && map.getSource("day-route")) map.getSource("day-route").setData({ type: "Feature", geometry: { type: "LineString", coordinates: coords } });
+          });
           map.addLayer({ id: "day-route", type: "line", source: "day-route", paint: { "line-color": "#7dd3fc", "line-width": 3, "line-dasharray": [2, 1.5] } });
         } catch (_) {}
       });
@@ -1354,8 +1503,10 @@
      SCREEN 8: TOOLKIT — LIVE WEATHER, ESSENTIALS & NOTES (stitch_08_toolkit_weather_hub)
      ═══════════════════════════════════════════════════════════════════════ */
   function renderToolkitView() {
-    const cityKey = STATE.toolkitCity || "SIN";
-    const isKul = cityKey === "KUL";
+    const cities = CFG.cities || {};
+    const cityKey = cities[STATE.toolkitCity] ? STATE.toolkitCity : Object.keys(cities)[0];
+    const city = cities[cityKey] || {};
+    const tk = city.toolkit || {}; // per-city copy lives in trip-config.js (cities.<code>.toolkit)
     const live = STATE.liveWeather[cityKey] || loadCachedWeather(cityKey);
     const ageMin = live ? Math.round((Date.now() - live.updatedAt) / 60000) : null;
     const d = live?.daily;
@@ -1391,15 +1542,11 @@
           </div>
 
           <!-- City Switcher Segmented Control -->
-          <div class="grid grid-cols-2 p-1 bg-surface-container-low rounded-xl gap-1">
-            <button data-action="set-toolkit-city" data-city="SIN" class="flex items-center justify-center space-x-1.5 py-1.5 px-3 rounded-lg ${!isKul ? "bg-surface-container-high text-primary font-semibold shadow-sm" : "text-on-surface-variant hover:text-on-surface font-medium"} font-headline text-xs transition-all duration-150">
-              <span>Singapore 🇸🇬</span>
-              ${!isKul ? `<span class="w-1.5 h-1.5 rounded-full bg-primary inline-block"></span>` : ""}
-            </button>
-            <button data-action="set-toolkit-city" data-city="KUL" class="flex items-center justify-center space-x-1.5 py-1.5 px-3 rounded-lg ${isKul ? "bg-surface-container-high text-primary font-semibold shadow-sm" : "text-on-surface-variant hover:text-on-surface font-medium"} font-headline text-xs transition-all duration-150">
-              <span>Kuala Lumpur 🇲🇾</span>
-              ${isKul ? `<span class="w-1.5 h-1.5 rounded-full bg-primary inline-block"></span>` : ""}
-            </button>
+          <div class="grid p-1 bg-surface-container-low rounded-xl gap-1" style="grid-template-columns:repeat(${Math.max(1, Object.keys(cities).length)},minmax(0,1fr))">
+            ${Object.entries(cities).map(([code, c]) => `
+            <button data-action="set-toolkit-city" data-city="${esc(code)}" class="flex items-center justify-center space-x-1.5 py-1.5 px-3 rounded-lg ${code === cityKey ? "bg-surface-container-high text-primary font-semibold shadow-sm" : "text-on-surface-variant font-medium"} font-headline text-xs">
+              <span>${esc(c.name || code)} ${esc(c.flag || "")}</span>
+            </button>`).join("")}
           </div>
         </section>
 
@@ -1411,7 +1558,7 @@
             <div class="flex items-center justify-between pb-3">
               <div class="flex items-center space-x-1.5">
                 <span class="material-symbols-outlined text-primary text-base" data-icon="satellite_alt">satellite_alt</span>
-                <span class="font-label text-[10px] font-bold tracking-wider text-on-surface uppercase">${isKul ? "KUALA LUMPUR" : "SINGAPORE"} · LIVE METEOROLOGY</span>
+                <span class="font-label text-[10px] font-bold tracking-wider text-on-surface uppercase">${esc((city.name || cityKey || "").toUpperCase())} · LIVE METEOROLOGY</span>
               </div>
               <div class="inline-flex items-center space-x-1 bg-tertiary-container/15 px-2 py-0.5 rounded-full">
                 <span class="w-1.5 h-1.5 rounded-full bg-tertiary animate-pulse"></span>
@@ -1450,148 +1597,44 @@
             </div>` : ""}`}
           </section>
 
-          <!-- 2. Essentials & Connectivity Bento Grid (2x2) -->
-          <section>
-            <div class="flex items-center justify-between mb-2.5 px-0.5">
-              <h2 class="font-headline text-xs font-bold tracking-wider text-outline uppercase">Field Utilities &amp; Logistics</h2>
-              <span class="font-label text-[10px] text-primary font-semibold">4 READY</span>
-            </div>
-            <div class="grid grid-cols-2 gap-3">
-              <!-- Card 1: Transit & Payment -->
-              <article class="bg-surface-container-low rounded-2xl p-3.5 flex flex-col justify-between space-y-3">
-                <div class="flex items-center justify-between">
-                  <div class="w-8 h-8 rounded-lg bg-surface-container-high flex items-center justify-center text-primary">
-                    <span class="material-symbols-outlined text-lg" data-icon="contactless">contactless</span>
-                  </div>
-                  <span class="font-label text-[9px] font-bold uppercase tracking-wider text-tertiary bg-tertiary-container/15 px-1.5 py-0.5 rounded-full">Tap to Pay</span>
-                </div>
+          <!-- 2. Per-city utilities (from trip-config cities.<code>.toolkit) -->
+          ${(() => {
+            const card = (icon, color, title, body, foot) => body ? `
+              <article class="bg-surface-container-low rounded-2xl p-3.5 flex flex-col justify-between space-y-2">
+                <div class="w-8 h-8 rounded-lg bg-surface-container-high flex items-center justify-center ${color}"><span class="material-symbols-outlined text-lg">${icon}</span></div>
                 <div>
-                  <h3 class="font-headline text-xs font-bold text-on-surface">Transit &amp; Fare</h3>
-                  <p class="font-headline text-[11px] text-on-surface-variant mt-1 leading-relaxed">
-                    Tap Visa/Mastercard directly at MRT/bus gantries (SimplyGo). KL: Grab + Touch &apos;n Go.</p>
+                  <h3 class="font-headline text-xs font-bold text-on-surface">${title}</h3>
+                  <div class="font-headline text-[11px] text-on-surface-variant mt-1 leading-relaxed">${body}</div>
                 </div>
-                <div class="pt-1.5 flex items-center space-x-1 font-label text-[10px] text-outline">
-                  <span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
-                  <span>No EZ-Link card required</span>
-                </div>
-              </article>
-
-              <!-- Card 2: Power & eSIM -->
-              <article class="bg-surface-container-low rounded-2xl p-3.5 flex flex-col justify-between space-y-3">
-                <div class="flex items-center justify-between">
-                  <div class="w-8 h-8 rounded-lg bg-surface-container-high flex items-center justify-center text-secondary">
-                    <span class="material-symbols-outlined text-lg" data-icon="electrical_services">electrical_services</span>
-                  </div>
-                  <span class="font-label text-[10px] font-bold text-secondary bg-secondary-container/30 px-1.5 py-0.5 rounded-md">TYPE G</span>
-                </div>
-                <div>
-                  <h3 class="font-headline text-xs font-bold text-on-surface">Power &amp; eSIM</h3>
-                  <p class="font-headline text-[11px] text-on-surface-variant mt-1 leading-relaxed">
-                    Type G (UK 3-pin, 230V) in both countries. eSIM plan: see Essentials docket.</p>
-                </div>
-                <div class="pt-1.5 flex items-center space-x-1 font-label text-[10px] text-outline">
-                  <span class="material-symbols-outlined text-[13px] text-primary" data-icon="sim_card">sim_card</span>
-                  <span>Carry a universal adapter</span>
-                </div>
-              </article>
-
-              <!-- Card 3: Emergency & Embassy -->
-              <article class="bg-surface-container-low rounded-2xl p-3.5 flex flex-col justify-between space-y-3">
-                <div class="flex items-center justify-between">
-                  <div class="w-8 h-8 rounded-lg bg-surface-container-high flex items-center justify-center text-rose-400">
-                    <span class="material-symbols-outlined text-lg" data-icon="emergency">emergency</span>
-                  </div>
-                  <span class="font-label text-[9px] font-bold text-rose-400 bg-rose-500/10 px-1.5 py-0.5 rounded-full">SOS 1-TAP</span>
-                </div>
-                <div>
-                  <h3 class="font-headline text-xs font-bold text-on-surface">Emergency Hub</h3>
-                  <div class="mt-1 space-y-0.5 font-label text-[11px] text-on-surface-variant">
-                    ${(isKul ? [["Police / Ambulance", "999"], ["From mobile", "112"]] : [["Ambulance / Fire", "995"], ["Police", "999"]]).map(([l, n]) => `
-                    <div class="flex justify-between items-center">
-                      <span>${l}:</span>
-                      <a class="text-primary font-bold" href="tel:${n}">${n}</a>
-                    </div>`).join("")}
-                  </div>
-                </div>
-                ${(() => {
-                  const cityName = (CFG.cities?.[cityKey]?.name || "").toLowerCase();
-                  const hc = (DATA.essentials?.emergencyContacts || []).find(c => /high commission|embassy|consulate/i.test(c.label) && c.label.toLowerCase().includes(cityName));
-                  return hc ? `<a class="pt-1 flex items-center justify-between text-[10px] font-headline text-outline" href="tel:${esc(hc.value.replace(/[^+\d]/g, ""))}">
-                    <span>${esc(hc.label.replace(/,.*$/, ""))}</span><span class="font-label text-primary font-bold">${esc(hc.value)}</span></a>`
-                    : `<span class="pt-1 text-[10px] font-headline text-outline">Local Emergency Lines</span>`;
-                })()}
-              </article>
-
-              <!-- Card 4: Etiquette & Customs -->
-              <article class="bg-surface-container-low rounded-2xl p-3.5 flex flex-col justify-between space-y-3">
-                <div class="flex items-center justify-between">
-                  <div class="w-8 h-8 rounded-lg bg-surface-container-high flex items-center justify-center text-amber-300">
-                    <span class="material-symbols-outlined text-lg" data-icon="gavel">gavel</span>
-                  </div>
-                  <span class="font-label text-[9px] font-bold text-amber-300 bg-amber-500/10 px-1.5 py-0.5 rounded-full">FINES INFO</span>
-                </div>
-                <div>
-                  <h3 class="font-headline text-xs font-bold text-on-surface">Customs &amp; Rules</h3>
-                  <p class="font-headline text-[11px] text-on-surface-variant mt-1 leading-relaxed">
-                    ${isKul ? "Dress modestly at mosques &amp; Batu Caves (sarong rental on site). Vaping legal but banned indoors in eateries." : "Strict ban on vaping &amp; chewing gum. Return hawker trays &amp; crockery to avoid S$300 statutory fine."}
-                  </p>
-                </div>
-                <div class="pt-1.5 flex items-center space-x-1 font-label text-[10px] text-outline">
-                  <span class="material-symbols-outlined text-[13px] text-amber-300" data-icon="restaurant">restaurant</span>
-                  <span>Clean Table First</span>
-                </div>
-              </article>
-            </div>
-          </section>
-
-          <!-- 3. Quick Portals & Scratchpad Notes Section -->
-          <section class="space-y-3">
-            <div class="flex items-center justify-between px-0.5">
-              <h2 class="font-headline text-xs font-bold tracking-wider text-outline uppercase">Fast Portals &amp; Clearances</h2>
-              <span class="font-label text-[10px] text-outline">IMMIGRATION READY</span>
-            </div>
-            <div class="bg-surface-container-low rounded-2xl divide-y divide-surface-container/60 overflow-hidden">
-              <a class="flex items-center justify-between p-3.5 hover:bg-surface-container/50 transition-colors" href="https://eservices.ica.gov.sg/sgarrivalcard/" target="_blank" rel="noopener">
-                <div class="flex items-center space-x-3">
-                  <div class="w-7 h-7 rounded-lg bg-tertiary-container/15 flex items-center justify-center text-tertiary">
-                    <span class="material-symbols-outlined text-base" data-icon="verified_user">verified_user</span>
-                  </div>
-                  <div>
-                    <p class="font-headline text-xs font-semibold text-on-surface">ICA SG Arrival Card (SGAC)</p>
-                    <p class="font-label text-[10px] text-outline">Mandatory entry submission (3 days prior)</p>
-                  </div>
-                </div>
-                <div class="flex items-center space-x-2">
-                  <span class="font-label text-[9px] font-semibold text-tertiary bg-tertiary-container/15 px-2 py-0.5 rounded-full">Submitted</span>
-                  <span class="material-symbols-outlined text-on-surface-variant text-base" data-icon="arrow_outward">arrow_outward</span>
-                </div>
-              </a>
-              <a class="flex items-center justify-between p-3.5 hover:bg-surface-container/50 transition-colors" href="https://www.jewelchangiairport.com/en/attractions/hsbc-rain-vortex.html" target="_blank" rel="noopener">
-                <div class="flex items-center space-x-3">
-                  <div class="w-7 h-7 rounded-lg bg-surface-container-high flex items-center justify-center text-primary">
-                    <span class="material-symbols-outlined text-base" data-icon="water_drop">water_drop</span>
-                  </div>
-                  <div>
-                    <p class="font-headline text-xs font-semibold text-on-surface">Changi Jewel Rain Vortex Guide</p>
-                    <p class="font-label text-[10px] text-outline">Light &amp; Music Show timings at T1</p>
-                  </div>
-                </div>
-                <span class="material-symbols-outlined text-on-surface-variant text-base" data-icon="arrow_outward">arrow_outward</span>
-              </a>
-              <a class="flex items-center justify-between p-3.5 hover:bg-surface-container/50 transition-colors" href="https://imigresen-online.imi.gov.my/mdac/main" target="_blank" rel="noopener">
-                <div class="flex items-center space-x-3">
-                  <div class="w-7 h-7 rounded-lg bg-surface-container-high flex items-center justify-center text-secondary">
-                    <span class="material-symbols-outlined text-base" data-icon="train">train</span>
-                  </div>
-                  <div>
-                    <p class="font-headline text-xs font-semibold text-on-surface">Malaysia Digital Arrival Card (MDAC)</p>
-                    <p class="font-label text-[10px] text-outline">Submit within 3 days before entering Malaysia</p>
-                  </div>
-                </div>
-                <span class="material-symbols-outlined text-on-surface-variant text-base" data-icon="arrow_outward">arrow_outward</span>
-              </a>
-            </div>
-
+                ${foot || ""}
+              </article>` : "";
+            const cityName = (city.name || "").toLowerCase();
+            const embassy = (DATA.essentials?.emergencyContacts || []).find(c => /high commission|embassy|consulate/i.test(c.label) && cityName && c.label.toLowerCase().includes(cityName));
+            const sos = (tk.emergency || []).map(([l, n]) => `<div class="flex justify-between"><span>${esc(l)}</span><a class="text-primary font-bold" href="tel:${esc(String(n).replace(/[^+\d]/g, ""))}">${esc(n)}</a></div>`).join("");
+            const cards = [
+              card("contactless", "text-primary", "Transit &amp; Fare", tk.transit && esc(tk.transit)),
+              card("electrical_services", "text-secondary", "Power &amp; SIM", tk.power && esc(tk.power)),
+              card("emergency", "text-rose-400", "Emergency", sos,
+                embassy ? `<a class="pt-1 flex items-center justify-between gap-2 text-[10px] text-outline" href="tel:${esc(embassy.value.replace(/[^+\d]/g, ""))}"><span class="truncate">${esc(embassy.label.replace(/,.*$/, ""))}</span><span class="font-label text-primary font-bold shrink-0">${esc(embassy.value)}</span></a>` : ""),
+              card("gavel", "text-amber-300", "Customs &amp; Rules", tk.customs && esc(tk.customs)),
+            ].filter(Boolean);
+            const portals = tk.portals || [];
+            return `
+              ${cards.length ? `<section><h2 class="font-headline text-xs font-bold tracking-wider text-outline uppercase mb-2.5 px-0.5">Field Utilities</h2><div class="grid grid-cols-2 gap-3">${cards.join("")}</div></section>` : ""}
+              <section class="space-y-3">
+                ${portals.length ? `
+                <h2 class="font-headline text-xs font-bold tracking-wider text-outline uppercase px-0.5">Fast Portals</h2>
+                <div class="bg-surface-container-low rounded-2xl divide-y divide-surface-container/60 overflow-hidden">
+                  ${portals.map(pt => `
+                  <a class="flex items-center justify-between p-3.5" href="${esc(pt.url)}" target="_blank" rel="noopener">
+                    <div class="min-w-0">
+                      <p class="font-headline text-xs font-semibold text-on-surface">${esc(pt.label)}</p>
+                      ${pt.sub ? `<p class="font-label text-[10px] text-outline">${esc(pt.sub)}</p>` : ""}
+                    </div>
+                    <span class="material-symbols-outlined text-on-surface-variant text-base">arrow_outward</span>
+                  </a>`).join("")}
+                </div>` : ""}`;
+          })()}
             <!-- Pinned Trip Scratchpad Note Card -->
             <article class="bg-surface-container-low rounded-2xl p-4 relative overflow-hidden">
               <div class="flex items-center justify-between pb-2.5">
@@ -1668,7 +1711,7 @@
           <form id="add-expense-form" class="space-y-3">
             <div>
               <label class="block text-[10px] font-label uppercase text-outline mb-1">Merchant / Description</label>
-              <input name="merchant" required placeholder="e.g. Lau Pa Sat Satay Stall #7" class="w-full px-3 py-2 rounded-xl bg-surface-container text-xs text-on-surface border border-outline-variant/30" />
+              <input name="merchant" required placeholder="e.g. Coffee, taxi, museum" class="w-full px-3 py-2 rounded-xl bg-surface-container text-xs text-on-surface border border-outline-variant/30" />
             </div>
             <div class="grid grid-cols-2 gap-2.5">
               <div>
@@ -1678,7 +1721,7 @@
               <div>
                 <label class="block text-[10px] font-label uppercase text-outline mb-1">Currency</label>
                 <select name="currency" class="w-full px-3 py-2 rounded-xl bg-surface-container text-xs font-label text-on-surface border border-outline-variant/30">
-                  ${(CFG.currencies || ["SGD", "MYR", "INR"]).map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
+                  ${(CFG.currencies || [HOME_CUR]).map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
                 </select>
               </div>
             </div>
@@ -1782,6 +1825,8 @@
     } else {
       root.innerHTML = renderTodayView();
     }
+
+    hydrateGoogle();
 
     // Bind live search inputs if present (full re-render, then restore focus + caret)
     const globalSearch = document.getElementById("global-search-input");
@@ -1935,7 +1980,7 @@
       a.download = `${SLUG}-expenses.csv`;
       a.click();
     } else if (action === "set-toolkit-city") {
-      const c = actEl.getAttribute("data-city") || "SIN";
+      const c = actEl.getAttribute("data-city") || "";
       STATE.toolkitCity = c;
       fetchLiveWeatherForCity(c).then(() => renderApp());
       renderApp();

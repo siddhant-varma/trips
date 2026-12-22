@@ -25,7 +25,17 @@ const TRIP_CONFIG = {
       lat: 1.2903,
       lon: 103.8519,
       timezone: "Asia/Singapore",
-      currency: "SGD"
+      currency: "SGD",
+      toolkit: {
+        transit: "Tap Visa/Mastercard directly at MRT/bus gantries (SimplyGo). No EZ-Link card needed.",
+        power: "Type G (UK 3-pin, 230V). eSIM plan: see Essentials docket.",
+        emergency: [["Ambulance / Fire", "995"], ["Police", "999"]],
+        customs: "Strict ban on vaping & chewing gum. Return hawker trays & crockery to avoid S$300 fine.",
+        portals: [
+          { label: "ICA SG Arrival Card (SGAC)", sub: "Mandatory, within 3 days before arrival", url: "https://eservices.ica.gov.sg/sgarrivalcard/" },
+          { label: "Changi Jewel Rain Vortex", sub: "Light & music show timings", url: "https://www.jewelchangiairport.com/en/attractions/hsbc-rain-vortex.html" }
+        ]
+      }
     },
     KUL: {
       name: "Kuala Lumpur",
@@ -33,11 +43,21 @@ const TRIP_CONFIG = {
       lat: 3.1478,
       lon: 101.6953,
       timezone: "Asia/Kuala_Lumpur",
-      currency: "MYR"
+      currency: "MYR",
+      toolkit: {
+        transit: "Grab for most rides; Touch 'n Go card for LRT/MRT/monorail.",
+        power: "Type G (UK 3-pin, 240V).",
+        emergency: [["Police / Ambulance", "999"], ["From mobile", "112"]],
+        customs: "Dress modestly at mosques & Batu Caves (sarong rental on site). Vaping banned indoors in eateries.",
+        portals: [
+          { label: "Malaysia Digital Arrival Card (MDAC)", sub: "Submit within 3 days before entering Malaysia", url: "https://imigresen-online.imi.gov.my/mdac/main" }
+        ]
+      }
     }
   },
 
   googleMaps: {
+    region: "SG",   // Map Tiles region bias
     apiKey: "",
     mapId:  ""
   },
@@ -61,7 +81,7 @@ const TRIP_CONFIG = {
     "Budget ceiling decision (₹1.55L cap vs ₹1.82-1.97L estimate)",
   ],
 
-  swCacheName: "trip-cache-v18",
+  swCacheName: "trip-cache-v22",
 
   dataFiles: [
     "itinerary","masterlist","budget","clusters",

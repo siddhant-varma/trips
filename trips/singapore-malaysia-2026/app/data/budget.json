@@ -1,7 +1,7 @@
 {
   "ceiling": 155000,
   "currency": "INR",
-  "fxNote": "Corrected [phone]: SGD→INR = 74.59, MYR→INR = 23.35 (live rates). Earlier line items had used stale ~62 SGD and ~18.5 MYR rates, understating costs ~20-26%. All SGD/MYR attraction costs below recomputed at correct rates.",
+  "fxNote": "Corrected 2026-09-05: SGD→INR = 74.59, MYR→INR = 23.35 (live rates). Earlier line items had used stale ~62 SGD and ~18.5 MYR rates, understating costs ~20-26%. All SGD/MYR attraction costs below recomputed at correct rates.",
   "buckets": [
     {
       "category": "Flights (DEL↔SIN RT)",
@@ -244,7 +244,7 @@
     }
   ],
   "flags": [
-    "CRITICAL: FX rates corrected [phone] — previous line items used stale ~62 SGD and ~18.5 MYR conversion rates. Real rates (SGD 74.59, MYR 23.35) push total estimate from ~₹1.44-1.55L to ~₹1.78-1.95L — now meaningfully OVER the ₹1.55L ceiling even before all attractions are booked",
+    "CRITICAL: FX rates corrected 2026-09-05 — previous line items used stale ~62 SGD and ~18.5 MYR conversion rates. Real rates (SGD 74.59, MYR 23.35) push total estimate from ~₹1.44-1.55L to ~₹1.78-1.95L — now meaningfully OVER the ₹1.55L ceiling even before all attractions are booked",
     "Water B Light Show Cruise is entirely unbooked and unbudgeted-as-paid despite being load-bearing for Day4 evening sequence",
     "Ceiling revision needed: either raise ceiling to ~₹1.85L or cut discretionary categories (Shopping, optional food) to compensate for the FX correction"
   ]
